@@ -77,8 +77,14 @@ export const WelcomeScreen: React.FC<Props> = ({ navigation }) => {
           Animated.timing(anim, { toValue: 0, duration: 0, useNativeDriver: true }),
         ]),
       );
-    pulse(ring1, 0).start();
-    pulse(ring2, 1000).start();
+    const anim1 = pulse(ring1, 0);
+    const anim2 = pulse(ring2, 1000);
+    anim1.start();
+    anim2.start();
+    return () => {
+      anim1.stop();
+      anim2.stop();
+    };
   }, [logoScale, logoOpacity, contentOpacity, ring1, ring2, navigation]);
 
   const handleStart = async () => {

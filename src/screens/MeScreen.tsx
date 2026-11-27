@@ -9,14 +9,30 @@ import {
   SafeAreaView,
   StatusBar,
   Alert,
+  TextInput,
 } from 'react-native';
+import { useFocusEffect } from '@react-navigation/native';
 import { Colors, Fonts, Spacing, Radius } from '../theme';
 import { Avatar } from '../components/Avatar';
-import { getDeviceName, getSettings, saveSettings, clearAllChats } from '../services/storage';
-import { AppSettings } from '../types';
+import {
+  getDeviceName,
+  setDeviceName,
+  getSettings,
+  saveSettings,
+  clearAllChats,
+} from '../services/storage';
+import {
+  getStatus,
+  setDiscoverable,
+  updateDeviceName,
+} from '../services/p2p';
+import { AppSettings, P2PStatus } from '../types';
 
 export const MeScreen: React.FC = () => {
-  const [deviceName, setDeviceNameState] = useState('');
+  const [deviceName, setDeviceNameState] = useState('My Device');
+  const [editingName, setEditingName] = useState(false);
+  const [draftName, setDraftName] = useState('');
+  const [p2pStatus, setP2pStatus] = useState<P2PStatus | null>(null);
   const [settings, setSettings] = useState<AppSettings>({
     discoverable: true,
     encryptMessages: true,
@@ -24,18 +40,49 @@ export const MeScreen: React.FC = () => {
   });
 
   useEffect(() => {
-    getDeviceName().then(n => setDeviceNameState(n || 'My Device'));
+    getDeviceName().then(n => {
+      const resolved = n || 'My Device';
+      setDeviceNameState(resolved);
+      setDraftName(resolved);
+    });
     getSettings().then(s => setSettings(s));
   }, []);
+
+  useFocusEffect(
+    useCallback(() => {
+      getStatus()
+        .then(s => setP2pStatus(s))
+        .catch(() => undefined);
+    }, []),
+  );
 
   const updateSetting = useCallback(
     async <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => {
       const updated = { ...settings, [key]: value };
       setSettings(updated);
       await saveSettings(updated);
+      if (key === 'discoverable') {
+        await setDiscoverable(Boolean(value));
+        const nextStatus = await getStatus().catch(() => null);
+        if (nextStatus) {
+          setP2pStatus(nextStatus);
+        }
+      }
     },
     [settings],
   );
+
+  const handleSaveName = useCallback(async () => {
+    const trimmed = draftName.trim();
+    if (trimmed.length < 2) {
+      Alert.alert('Invalid name', 'Device name must be at least 2 characters.');
+      return;
+    }
+    setDeviceNameState(trimmed);
+    setEditingName(false);
+    await setDeviceName(trimmed);
+    await updateDeviceName(trimmed);
+  }, [draftName]);
 
   const handleClearChats = useCallback(() => {
     Alert.alert(
@@ -55,6 +102,10 @@ export const MeScreen: React.FC = () => {
     );
   }, []);
 
+  const networkSummary = p2pStatus?.running
+    ? `${p2pStatus.localIp || 'LAN'} · TCP :${p2pStatus.port}`
+    : 'mDNS standby';
+
   return (
     <SafeAreaView style={styles.safeArea}>
       <StatusBar barStyle="dark-content" />
@@ -63,32 +114,59 @@ export const MeScreen: React.FC = () => {
         contentContainerStyle={styles.content}
         showsVerticalScrollIndicator={false}
       >
-        {/* Header */}
         <Text style={styles.title}>Me</Text>
 
-        {/* Identity card */}
         <View style={styles.identityCard}>
           <Avatar name={deviceName} size={56} />
           <View style={styles.identityInfo}>
-            <Text style={styles.identityName}>{deviceName}</Text>
+            {editingName ? (
+              <View style={styles.editRow}>
+                <TextInput
+                  style={styles.nameInput}
+                  value={draftName}
+                  onChangeText={setDraftName}
+                  maxLength={30}
+                  autoFocus
+                  returnKeyType="done"
+                  onSubmitEditing={handleSaveName}
+                />
+                <TouchableOpacity
+                  style={styles.saveNameBtn}
+                  onPress={handleSaveName}
+                >
+                  <Text style={styles.saveNameText}>Save</Text>
+                </TouchableOpacity>
+              </View>
+            ) : (
+              <View style={styles.nameRow}>
+                <Text style={styles.identityName}>{deviceName}</Text>
+                <TouchableOpacity
+                  onPress={() => {
+                    setDraftName(deviceName);
+                    setEditingName(true);
+                  }}
+                >
+                  <Text style={styles.editLink}>Edit</Text>
+                </TouchableOpacity>
+              </View>
+            )}
             <Text style={styles.identitySubtitle}>
-              Visible to nearby devices as this name
+              Visible via mDNS · {networkSummary}
             </Text>
           </View>
         </View>
 
-        {/* Settings section */}
         <View style={styles.settingsCard}>
           <SettingRow
             label="Discoverable"
-            subtitle="Let nearby Trill users find you"
+            subtitle="Advertise this device via mDNS on local Wi-Fi"
             value={settings.discoverable}
             onToggle={v => updateSetting('discoverable', v)}
           />
           <View style={styles.settingDivider} />
           <SettingRow
             label="Encrypt messages"
-            subtitle="Keys are created and kept on this device"
+            subtitle="Local LAN key exchange (coming next)"
             value={settings.encryptMessages}
             onToggle={v => updateSetting('encryptMessages', v)}
           />
@@ -101,15 +179,14 @@ export const MeScreen: React.FC = () => {
           />
         </View>
 
-        {/* Privacy note */}
         <View style={styles.privacyNote}>
           <Text style={styles.privacyText}>
             <Text style={styles.privacyBold}>Your data stays here. </Text>
-            Chats are stored only on this phone. No account, no server.
+            Chats are stored only on this phone and travel directly over your
+            local network. No account, no server.
           </Text>
         </View>
 
-        {/* Clear chats */}
         <TouchableOpacity
           style={styles.clearBtn}
           onPress={handleClearChats}
@@ -181,16 +258,54 @@ const styles = StyleSheet.create({
     gap: 14,
   },
   identityInfo: { flex: 1 },
+  nameRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  editRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  nameInput: {
+    flex: 1,
+    backgroundColor: 'rgba(255,255,255,0.12)',
+    color: Colors.white,
+    fontFamily: Fonts.semiBold,
+    fontSize: 16,
+    borderRadius: Radius.sm,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  saveNameBtn: {
+    backgroundColor: Colors.teal,
+    borderRadius: Radius.sm,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+  },
+  saveNameText: {
+    color: Colors.white,
+    fontFamily: Fonts.semiBold,
+    fontSize: 13,
+  },
+  editLink: {
+    color: Colors.teal,
+    fontFamily: Fonts.semiBold,
+    fontSize: 13,
+  },
   identityName: {
     fontSize: 18,
     fontFamily: Fonts.bold,
     color: Colors.white,
+    flexShrink: 1,
   },
   identitySubtitle: {
     fontSize: 13,
     fontFamily: Fonts.regular,
-    color: Colors.muted,
-    marginTop: 3,
+    color: 'rgba(255,255,255,0.7)',
+    marginTop: 4,
     lineHeight: 18,
   },
   settingsCard: {

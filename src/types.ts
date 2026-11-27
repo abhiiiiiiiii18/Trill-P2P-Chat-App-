@@ -2,12 +2,14 @@ export type Peer = {
   id: string;
   name: string;
   status: 'online' | 'away' | 'offline';
-  distance?: string; // e.g. "8 m away"
+  host?: string;
+  port?: number;
+  distance?: string;
   lastSeen?: string;
   avatarColor?: string;
 };
 
-export type MessageStatus = 'sent' | 'delivered' | 'read';
+export type MessageStatus = 'sending' | 'sent' | 'delivered' | 'read' | 'failed';
 
 export type Message = {
   id: string;
@@ -29,6 +31,14 @@ export type AppSettings = {
   discoverable: boolean;
   encryptMessages: boolean;
   autoAcceptFiles: boolean;
+};
+
+export type P2PStatus = {
+  running: boolean;
+  discoverable: boolean;
+  port: number;
+  localIp: string;
+  peerCount: number;
 };
 
 export type RootStackParamList = {

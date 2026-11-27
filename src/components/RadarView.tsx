@@ -5,35 +5,35 @@ import {
   StyleSheet,
   Animated,
   Easing,
+  TouchableOpacity,
 } from 'react-native';
-import { Colors } from '../theme';
+import { Colors, Fonts } from '../theme';
+import { Peer } from '../types';
 
 type Props = {
-  peerCount?: number;
+  peers?: Peer[];
+  onPeerPress?: (peer: Peer) => void;
 };
 
 const RADAR_SIZE = 260;
 const CENTER = RADAR_SIZE / 2;
 const YOU_RADIUS = 30;
 
-// Fixed positions for peer avatars around the radar
 const PEER_POSITIONS = [
-  { x: CENTER - 80, y: CENTER - 60 },  // top-left  (M)
-  { x: CENTER + 65, y: CENTER - 70 },  // top-right (S)
-  { x: CENTER - 90, y: CENTER + 55 },  // bot-left  (U)
-  { x: CENTER + 60, y: CENTER + 50 },  // bot-right (H)
+  { x: CENTER - 80, y: CENTER - 60 },
+  { x: CENTER + 65, y: CENTER - 70 },
+  { x: CENTER - 90, y: CENTER + 55 },
+  { x: CENTER + 60, y: CENTER + 50 },
+  { x: CENTER, y: CENTER - 95 },
+  { x: CENTER - 5, y: CENTER + 92 },
 ];
 
-const PEER_COLORS = ['#9B8DC8', '#4AA9AD', '#86C9A4', '#F5B8A0'];
-const PEER_INITIALS = ['M', 'S', 'U', 'H'];
-
-export const RadarView: React.FC<Props> = ({ peerCount = 4 }) => {
+export const RadarView: React.FC<Props> = ({ peers = [], onPeerPress }) => {
   const pulse1 = useRef(new Animated.Value(0)).current;
   const pulse2 = useRef(new Animated.Value(0)).current;
   const rotate = useRef(new Animated.Value(0)).current;
 
   useEffect(() => {
-    // Pulsing rings
     const pulseAnim = (anim: Animated.Value, delay: number) =>
       Animated.loop(
         Animated.sequence([
@@ -52,7 +52,6 @@ export const RadarView: React.FC<Props> = ({ peerCount = 4 }) => {
         ]),
       );
 
-    // Rotating sweep line
     const rotateAnim = Animated.loop(
       Animated.timing(rotate, {
         toValue: 1,
@@ -73,8 +72,15 @@ export const RadarView: React.FC<Props> = ({ peerCount = 4 }) => {
   }, [pulse1, pulse2, rotate]);
 
   const pulseStyle = (anim: Animated.Value) => ({
-    transform: [{ scale: anim.interpolate({ inputRange: [0, 1], outputRange: [0.6, 1] }) }],
-    opacity: anim.interpolate({ inputRange: [0, 0.3, 1], outputRange: [0, 0.4, 0] }),
+    transform: [
+      {
+        scale: anim.interpolate({ inputRange: [0, 1], outputRange: [0.6, 1] }),
+      },
+    ],
+    opacity: anim.interpolate({
+      inputRange: [0, 0.3, 1],
+      outputRange: [0, 0.4, 0],
+    }),
   });
 
   const rotateStyle = {
@@ -88,42 +94,44 @@ export const RadarView: React.FC<Props> = ({ peerCount = 4 }) => {
     ],
   };
 
+  const visiblePeers = peers.slice(0, PEER_POSITIONS.length);
+
   return (
     <View style={styles.container}>
-      {/* Outer dashed ring */}
       <View style={styles.ring3} />
-      {/* Middle dashed ring */}
       <View style={styles.ring2} />
-      {/* Inner solid ring */}
       <View style={styles.ring1} />
 
-      {/* Pulse animations */}
       <Animated.View style={[styles.pulseRing, pulseStyle(pulse1)]} />
       <Animated.View style={[styles.pulseRing, pulseStyle(pulse2)]} />
 
-      {/* Rotating sweep */}
       <Animated.View style={[styles.sweepContainer, rotateStyle]}>
         <View style={styles.sweep} />
       </Animated.View>
 
-      {/* Peer avatars */}
-      {PEER_POSITIONS.slice(0, peerCount).map((pos, i) => (
-        <View
-          key={i}
-          style={[
-            styles.peerDot,
-            {
-              left: pos.x - 20,
-              top: pos.y - 20,
-              backgroundColor: PEER_COLORS[i],
-            },
-          ]}
-        >
-          <Text style={styles.peerInitial}>{PEER_INITIALS[i]}</Text>
-        </View>
-      ))}
+      {visiblePeers.map((peer, i) => {
+        const pos = PEER_POSITIONS[i];
+        const initial = peer.name.trim().charAt(0).toUpperCase() || '?';
+        return (
+          <TouchableOpacity
+            key={peer.id}
+            activeOpacity={0.8}
+            onPress={() => onPeerPress?.(peer)}
+            accessibilityLabel={`Chat with ${peer.name}`}
+            style={[
+              styles.peerDot,
+              {
+                left: pos.x - 20,
+                top: pos.y - 20,
+                backgroundColor: peer.avatarColor || Colors.teal,
+              },
+            ]}
+          >
+            <Text style={styles.peerInitial}>{initial}</Text>
+          </TouchableOpacity>
+        );
+      })}
 
-      {/* You dot */}
       <View style={styles.youDot}>
         <Text style={styles.youLabel}>You</Text>
       </View>
@@ -201,11 +209,16 @@ const styles = StyleSheet.create({
     borderRadius: 20,
     alignItems: 'center',
     justifyContent: 'center',
+    shadowColor: Colors.ink,
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.18,
+    shadowRadius: 4,
+    elevation: 4,
   },
   peerInitial: {
     color: Colors.white,
     fontSize: 15,
-    fontWeight: '700',
+    fontFamily: Fonts.bold,
   },
   youDot: {
     width: YOU_RADIUS * 2,
@@ -223,6 +236,6 @@ const styles = StyleSheet.create({
   youLabel: {
     color: Colors.white,
     fontSize: 13,
-    fontWeight: '700',
+    fontFamily: Fonts.bold,
   },
 });

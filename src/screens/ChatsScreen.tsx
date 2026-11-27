@@ -9,13 +9,17 @@ import {
   StatusBar,
   TextInput,
 } from 'react-native';
-import { useNavigation } from '@react-navigation/native';
+import { useFocusEffect, useNavigation } from '@react-navigation/native';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RootStackParamList, Peer, Conversation } from '../types';
 import { Colors, Fonts, Spacing, Radius } from '../theme';
 import { Avatar } from '../components/Avatar';
-import { MOCK_PEERS } from '../services/p2p';
-import { getMessages } from '../services/storage';
+import { getKnownPeers, getMessages } from '../services/storage';
+import {
+  getPeers,
+  subscribeConversationsChanged,
+  subscribePeers,
+} from '../services/p2p';
 
 type NavProp = NativeStackNavigationProp<RootStackParamList>;
 
@@ -28,7 +32,11 @@ const formatTime = (ts: number): string => {
 
   if (days > 6) return new Date(ts).toLocaleDateString();
   if (days === 1) return 'Yesterday';
-  if (days > 1) return ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][new Date(ts).getDay()];
+  if (days > 1) {
+    return ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][
+      new Date(ts).getDay()
+    ];
+  }
   if (hours > 0) {
     const h = new Date(ts).getHours();
     const m = new Date(ts).getMinutes().toString().padStart(2, '0');
@@ -39,34 +47,34 @@ const formatTime = (ts: number): string => {
   return 'Now';
 };
 
+const RowSeparator: React.FC = () => <View style={styles.separator} />;
+
 export const ChatsScreen: React.FC = () => {
   const navigation = useNavigation<NavProp>();
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
-  const [loading, setLoading] = useState(true);
-
-  useEffect(() => {
-    loadConversations();
-  }, []);
 
   const loadConversations = useCallback(async () => {
-    setLoading(true);
-    // Build conversations from known peers + their messages
-    const convs: Conversation[] = await Promise.all(
-      MOCK_PEERS.map(async (peer, idx) => {
-        const messages = await getMessages(peer.id);
-        // Inject mock data if no real messages exist
-        const mockMessages = MOCK_LAST_MESSAGES[idx];
+    const [knownPeers, livePeers] = await Promise.all([
+      getKnownPeers(),
+      Promise.resolve(getPeers()),
+    ]);
+
+    const liveById = new Map(livePeers.map(p => [p.id, p]));
+    const convs = await Promise.all(
+      knownPeers.map(async known => {
+        const messages = await getMessages(known.id);
         if (messages.length === 0) {
-          return {
-            peer,
-            lastMessage: mockMessages.text,
-            lastTimestamp: Date.now() - mockMessages.ago,
-            unreadCount: mockMessages.unread,
-          };
+          return null;
         }
+        const live = liveById.get(known.id);
+        const peer: Peer = live
+          ? { ...known, ...live, status: 'online' }
+          : { ...known, status: 'offline' };
         const last = messages[messages.length - 1];
-        const unread = messages.filter(m => !m.fromMe && m.status !== 'read').length;
+        const unread = messages.filter(
+          m => !m.fromMe && m.status !== 'read',
+        ).length;
         return {
           peer,
           lastMessage: last.fromMe ? `You: ${last.text}` : last.text,
@@ -75,9 +83,25 @@ export const ChatsScreen: React.FC = () => {
         };
       }),
     );
-    setConversations(convs.sort((a, b) => b.lastTimestamp - a.lastTimestamp));
-    setLoading(false);
+
+    const valid = convs.filter((c): c is Conversation => c !== null);
+    setConversations(valid.sort((a, b) => b.lastTimestamp - a.lastTimestamp));
   }, []);
+
+  useFocusEffect(
+    useCallback(() => {
+      loadConversations();
+    }, [loadConversations]),
+  );
+
+  useEffect(() => {
+    const unsubConv = subscribeConversationsChanged(loadConversations);
+    const unsubPeers = subscribePeers(() => loadConversations());
+    return () => {
+      unsubConv();
+      unsubPeers();
+    };
+  }, [loadConversations]);
 
   const filtered = conversations.filter(c =>
     c.peer.name.toLowerCase().includes(searchQuery.toLowerCase()),
@@ -113,10 +137,26 @@ export const ChatsScreen: React.FC = () => {
         renderItem={({ item }) => (
           <ConversationRow conversation={item} onPress={handleOpen} />
         )}
-        ItemSeparatorComponent={() => <View style={styles.separator} />}
-        contentContainerStyle={styles.list}
+        ItemSeparatorComponent={RowSeparator}
+        contentContainerStyle={
+          filtered.length === 0 ? styles.emptyContainer : styles.list
+        }
+        ListEmptyComponent={
+          <View style={styles.emptyCard}>
+            <Text style={styles.emptyTitle}>
+              {searchQuery ? 'No matching chats' : 'No conversations yet'}
+            </Text>
+            <Text style={styles.emptySubtitle}>
+              {searchQuery
+                ? 'Try a different name.'
+                : 'Head to the Nearby tab to discover peers on your Wi-Fi and start a chat.'}
+            </Text>
+          </View>
+        }
         ListFooterComponent={
-          <Text style={styles.footer}>Messages live only on this phone</Text>
+          filtered.length > 0 ? (
+            <Text style={styles.footer}>Messages live only on this phone</Text>
+          ) : undefined
         }
       />
     </SafeAreaView>
@@ -138,7 +178,10 @@ const ConversationRow: React.FC<RowProps> = ({ conversation, onPress }) => {
       activeOpacity={0.7}
       accessibilityLabel={`Open chat with ${peer.name}`}
     >
-      <Avatar name={peer.name} size={52} color={peer.avatarColor} />
+      <View style={styles.avatarWrap}>
+        <Avatar name={peer.name} size={52} color={peer.avatarColor} />
+        {peer.status === 'online' ? <View style={styles.onlineDot} /> : null}
+      </View>
       <View style={styles.rowBody}>
         <View style={styles.rowTop}>
           <Text style={[styles.peerName, hasUnread && styles.peerNameBold]}>
@@ -165,15 +208,6 @@ const ConversationRow: React.FC<RowProps> = ({ conversation, onPress }) => {
     </TouchableOpacity>
   );
 };
-
-// ─── Mock Data ────────────────────────────────────────────────────────────────
-
-const MOCK_LAST_MESSAGES = [
-  { text: 'Sent you the build file', ago: 6 * 60000, unread: 2 },
-  { text: 'Are you in the lab?', ago: 72 * 60000, unread: 1 },
-  { text: 'Okay, see you tomorrow', ago: 28 * 3600000, unread: 0 },
-  { text: 'You: Review 2 slides done', ago: 3 * 86400000, unread: 0 },
-];
 
 // ─── Styles ───────────────────────────────────────────────────────────────────
 
@@ -213,6 +247,30 @@ const styles = StyleSheet.create({
     color: Colors.ink,
   },
   list: { paddingBottom: 80 },
+  emptyContainer: {
+    flexGrow: 1,
+    paddingHorizontal: Spacing.lg,
+    paddingTop: Spacing.lg,
+  },
+  emptyCard: {
+    backgroundColor: Colors.white,
+    borderRadius: Radius.lg,
+    padding: Spacing.lg,
+    borderWidth: 1,
+    borderColor: Colors.border,
+    gap: 6,
+  },
+  emptyTitle: {
+    fontSize: 16,
+    fontFamily: Fonts.semiBold,
+    color: Colors.ink,
+  },
+  emptySubtitle: {
+    fontSize: 14,
+    fontFamily: Fonts.regular,
+    color: Colors.muted,
+    lineHeight: 20,
+  },
   separator: {
     height: 1,
     backgroundColor: Colors.border,
@@ -225,6 +283,20 @@ const styles = StyleSheet.create({
     paddingVertical: 12,
     minHeight: 68,
     backgroundColor: Colors.background,
+  },
+  avatarWrap: {
+    position: 'relative',
+  },
+  onlineDot: {
+    position: 'absolute',
+    right: 0,
+    bottom: 0,
+    width: 13,
+    height: 13,
+    borderRadius: 7,
+    backgroundColor: Colors.teal,
+    borderWidth: 2,
+    borderColor: Colors.background,
   },
   rowBody: { flex: 1, marginLeft: 12 },
   rowTop: {

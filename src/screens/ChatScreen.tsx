@@ -10,12 +10,27 @@ import {
   KeyboardAvoidingView,
   Platform,
   StatusBar,
+  Alert,
 } from 'react-native';
 import { NativeStackScreenProps } from '@react-navigation/native-stack';
-import { RootStackParamList, Message } from '../types';
+import { RootStackParamList, Message, Peer } from '../types';
 import { Colors, Fonts, Spacing, Radius } from '../theme';
 import { Avatar } from '../components/Avatar';
-import { getMessages, addMessage } from '../services/storage';
+import {
+  addMessage,
+  getMessages,
+  markIncomingMessagesRead,
+  saveKnownPeer,
+  updateMessageStatus,
+} from '../services/storage';
+import {
+  getPeerById,
+  sendMessage,
+  sendReadReceipts,
+  subscribeMessages,
+  subscribeMessageStatus,
+  subscribePeers,
+} from '../services/p2p';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'Chat'>;
 
@@ -27,26 +42,95 @@ const formatBubbleTime = (ts: number): string => {
 };
 
 export const ChatScreen: React.FC<Props> = ({ route, navigation }) => {
-  const { peer } = route.params;
+  const initialPeer = route.params.peer;
+  const [peer, setPeer] = useState<Peer>(() => {
+    const live = getPeerById(initialPeer.id);
+    return live ? { ...initialPeer, ...live, status: 'online' } : initialPeer;
+  });
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
   const listRef = useRef<FlatList>(null);
 
+  const loadMessages = useCallback(async () => {
+    const stored = await getMessages(initialPeer.id);
+    setMessages(stored);
+    const newlyReadIds = await markIncomingMessagesRead(initialPeer.id);
+    if (newlyReadIds.length > 0) {
+      const updated = await getMessages(initialPeer.id);
+      setMessages(updated);
+      sendReadReceipts(peer, newlyReadIds).catch(() => undefined);
+    }
+  }, [initialPeer.id, peer]);
+
   useEffect(() => {
     navigation.setOptions({ headerShown: false });
+    saveKnownPeer(peer).catch(() => undefined);
     loadMessages();
-  }, [navigation]);
+  }, [navigation, loadMessages, peer]);
 
-  const loadMessages = async () => {
-    const stored = await getMessages(peer.id);
-    if (stored.length === 0) {
-      // Inject mock conversation
-      setMessages(MOCK_MESSAGES(peer.id));
-    } else {
-      setMessages(stored);
-    }
-  };
+  useEffect(() => {
+    const unsubPeers = subscribePeers(list => {
+      const live = list.find(p => p.id === initialPeer.id);
+      if (live) {
+        setPeer(prev => ({ ...prev, ...live, status: 'online' }));
+      } else {
+        setPeer(prev => ({ ...prev, status: 'offline' }));
+      }
+    });
+
+    const unsubMsgs = subscribeMessages(async (msg, senderPeer) => {
+      if (msg.peerId !== initialPeer.id) {
+        return;
+      }
+      setMessages(prev =>
+        prev.some(m => m.id === msg.id) ? prev : [...prev, msg],
+      );
+      await markIncomingMessagesRead(initialPeer.id);
+      setMessages(prev =>
+        prev.map(m => (m.id === msg.id ? { ...m, status: 'read' } : m)),
+      );
+      sendReadReceipts(senderPeer, [msg.id]).catch(() => undefined);
+      setTimeout(() => listRef.current?.scrollToEnd({ animated: true }), 80);
+    });
+
+    const unsubStatus = subscribeMessageStatus(evt => {
+      if (evt.peerId !== initialPeer.id) {
+        return;
+      }
+      setMessages(prev =>
+        prev.map(m =>
+          m.id === evt.msgId ? { ...m, status: evt.status } : m,
+        ),
+      );
+    });
+
+    return () => {
+      unsubPeers();
+      unsubMsgs();
+      unsubStatus();
+    };
+  }, [initialPeer.id]);
+
+  const transmitMessage = useCallback(
+    async (msg: Message) => {
+      try {
+        const resultStatus = await sendMessage(peer, msg);
+        await updateMessageStatus(peer.id, msg.id, resultStatus);
+        setMessages(prev =>
+          prev.map(m =>
+            m.id === msg.id ? { ...m, status: resultStatus } : m,
+          ),
+        );
+      } catch {
+        await updateMessageStatus(peer.id, msg.id, 'failed');
+        setMessages(prev =>
+          prev.map(m => (m.id === msg.id ? { ...m, status: 'failed' } : m)),
+        );
+      }
+    },
+    [peer],
+  );
 
   const handleSend = useCallback(async () => {
     const text = input.trim();
@@ -54,24 +138,30 @@ export const ChatScreen: React.FC<Props> = ({ route, navigation }) => {
     setSending(true);
     setInput('');
     const msg: Message = {
-      id: `msg-${Date.now()}`,
+      id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       peerId: peer.id,
       text,
       fromMe: true,
       timestamp: Date.now(),
-      status: 'sent',
+      status: 'sending',
     };
     const updated = await addMessage(peer.id, msg);
     setMessages(updated);
-    setTimeout(() => listRef.current?.scrollToEnd({ animated: true }), 100);
-    // Simulate delivery tick after 800ms
-    setTimeout(() => {
-      setMessages(prev =>
-        prev.map(m => (m.id === msg.id ? { ...m, status: 'delivered' } : m)),
-      );
-    }, 800);
+    setTimeout(() => listRef.current?.scrollToEnd({ animated: true }), 80);
+    await transmitMessage(msg);
     setSending(false);
-  }, [input, peer.id, sending]);
+  }, [input, peer.id, sending, transmitMessage]);
+
+  const handleRetry = useCallback(
+    async (msg: Message) => {
+      await updateMessageStatus(peer.id, msg.id, 'sending');
+      setMessages(prev =>
+        prev.map(m => (m.id === msg.id ? { ...m, status: 'sending' } : m)),
+      );
+      await transmitMessage(msg);
+    },
+    [peer.id, transmitMessage],
+  );
 
   const renderItem = useCallback(
     ({ item, index }: { item: Message; index: number }) => {
@@ -85,17 +175,22 @@ export const ChatScreen: React.FC<Props> = ({ route, navigation }) => {
           showAvatar={showAvatar}
           peerName={peer.name}
           peerColor={peer.avatarColor}
+          onRetry={handleRetry}
         />
       );
     },
-    [messages, peer],
+    [messages, peer, handleRetry],
   );
+
+  const isOnline = peer.status === 'online';
+  const headerSubtitle = isOnline
+    ? `Direct TCP · ${peer.host ?? 'On Wi-Fi'}`
+    : 'Offline on LAN · messages saved locally';
 
   return (
     <SafeAreaView style={styles.safeArea}>
       <StatusBar barStyle="light-content" />
 
-      {/* Custom Header */}
       <View style={styles.header}>
         <TouchableOpacity
           onPress={() => navigation.goBack()}
@@ -107,7 +202,14 @@ export const ChatScreen: React.FC<Props> = ({ route, navigation }) => {
         <Avatar name={peer.name} size={38} color={peer.avatarColor} />
         <View style={styles.headerInfo}>
           <Text style={styles.headerName}>{peer.name}</Text>
-          <Text style={styles.headerSub}>Direct · end-to-end encrypted</Text>
+          <Text
+            style={[
+              styles.headerSub,
+              !isOnline && styles.headerSubOffline,
+            ]}
+          >
+            {headerSubtitle}
+          </Text>
         </View>
       </View>
 
@@ -116,10 +218,9 @@ export const ChatScreen: React.FC<Props> = ({ route, navigation }) => {
         behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
         keyboardVerticalOffset={0}
       >
-        {/* System note */}
         <View style={styles.systemNote}>
           <Text style={styles.systemNoteText}>
-            Connected on same network · no server
+            Connected via local Wi-Fi · no cloud server
           </Text>
         </View>
 
@@ -130,16 +231,28 @@ export const ChatScreen: React.FC<Props> = ({ route, navigation }) => {
           renderItem={renderItem}
           contentContainerStyle={styles.messageList}
           onLayout={() => listRef.current?.scrollToEnd({ animated: false })}
+          ListEmptyComponent={
+            <Text style={styles.emptyChat}>
+              Say hi to {peer.name} over your local network.
+            </Text>
+          }
         />
 
-        {/* Input bar */}
         <View style={styles.inputBar}>
-          <TouchableOpacity style={styles.attachBtn}>
+          <TouchableOpacity
+            style={styles.attachBtn}
+            onPress={() =>
+              Alert.alert(
+                'File transfer',
+                'Direct LAN file sharing will be added in the next milestone.',
+              )
+            }
+          >
             <Text style={styles.attachIcon}>＋</Text>
           </TouchableOpacity>
           <TextInput
             style={styles.input}
-            placeholder="Message"
+            placeholder={isOnline ? 'Message' : 'Peer offline — tap Send to try'}
             placeholderTextColor={Colors.muted}
             value={input}
             onChangeText={setInput}
@@ -169,6 +282,7 @@ type BubbleProps = {
   showAvatar: boolean;
   peerName: string;
   peerColor?: string;
+  onRetry: (msg: Message) => void;
 };
 
 const MessageBubble: React.FC<BubbleProps> = ({
@@ -176,19 +290,30 @@ const MessageBubble: React.FC<BubbleProps> = ({
   showAvatar,
   peerName,
   peerColor,
+  onRetry,
 }) => {
   const isMe = message.fromMe;
+  const isFailed = isMe && message.status === 'failed';
 
   const statusIcon = isMe
     ? message.status === 'read'
       ? '✓✓'
       : message.status === 'delivered'
       ? '✓✓'
+      : message.status === 'failed'
+      ? '!'
+      : message.status === 'sending'
+      ? '·'
       : '✓'
     : null;
 
   return (
-    <View style={[styles.bubbleRow, isMe ? styles.bubbleRowMe : styles.bubbleRowThem]}>
+    <View
+      style={[
+        styles.bubbleRow,
+        isMe ? styles.bubbleRowMe : styles.bubbleRowThem,
+      ]}
+    >
       {!isMe && (
         <View style={styles.avatarSlot}>
           {showAvatar && (
@@ -196,81 +321,44 @@ const MessageBubble: React.FC<BubbleProps> = ({
           )}
         </View>
       )}
-      <View
+      <TouchableOpacity
+        disabled={!isFailed}
+        activeOpacity={0.8}
+        onPress={() => onRetry(message)}
         style={[
           styles.bubble,
           isMe ? styles.bubbleMe : styles.bubbleThem,
         ]}
       >
-        <Text style={[styles.bubbleText, isMe ? styles.bubbleTextMe : styles.bubbleTextThem]}>
+        <Text
+          style={[
+            styles.bubbleText,
+            isMe ? styles.bubbleTextMe : styles.bubbleTextThem,
+          ]}
+        >
           {message.text}
         </Text>
         <View style={styles.bubbleMeta}>
           <Text style={[styles.bubbleTime, isMe && styles.bubbleTimeMe]}>
-            {formatBubbleTime(message.timestamp)}
+            {isFailed
+              ? 'Not delivered · Tap to retry'
+              : formatBubbleTime(message.timestamp)}
           </Text>
           {statusIcon && (
             <Text
               style={[
                 styles.tick,
                 message.status === 'read' && styles.tickRead,
+                isFailed && styles.tickFailed,
               ]}
             >
               {statusIcon}
             </Text>
           )}
         </View>
-      </View>
+      </TouchableOpacity>
     </View>
   );
-};
-
-// ─── Mock conversation ────────────────────────────────────────────────────────
-
-const MOCK_MESSAGES = (peerId: string): Message[] => {
-  const base = Date.now() - 30 * 60000;
-  return [
-    {
-      id: 'm1',
-      peerId,
-      text: 'Hey! Found you on the lab Wi-Fi',
-      fromMe: false,
-      timestamp: base,
-      status: 'read',
-    },
-    {
-      id: 'm2',
-      peerId,
-      text: 'Nice, no internet needed right?',
-      fromMe: true,
-      timestamp: base + 60000,
-      status: 'read',
-    },
-    {
-      id: 'm3',
-      peerId,
-      text: 'Nope, straight device to device',
-      fromMe: false,
-      timestamp: base + 120000,
-      status: 'read',
-    },
-    {
-      id: 'm4',
-      peerId,
-      text: 'Sending the build file now',
-      fromMe: false,
-      timestamp: base + 180000,
-      status: 'read',
-    },
-    {
-      id: 'm5',
-      peerId,
-      text: 'Got it, installing',
-      fromMe: true,
-      timestamp: base + 240000,
-      status: 'delivered',
-    },
-  ];
 };
 
 // ─── Styles ───────────────────────────────────────────────────────────────────
@@ -311,6 +399,9 @@ const styles = StyleSheet.create({
     color: Colors.teal,
     marginTop: 1,
   },
+  headerSubOffline: {
+    color: Colors.orange,
+  },
   systemNote: {
     alignSelf: 'center',
     backgroundColor: Colors.border,
@@ -323,6 +414,13 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontFamily: Fonts.regular,
     color: Colors.muted,
+  },
+  emptyChat: {
+    textAlign: 'center',
+    fontSize: 14,
+    fontFamily: Fonts.regular,
+    color: Colors.muted,
+    marginTop: Spacing.lg,
   },
   messageList: {
     paddingHorizontal: Spacing.md,
@@ -384,13 +482,14 @@ const styles = StyleSheet.create({
     fontFamily: Fonts.regular,
     color: Colors.muted,
   },
-  bubbleTimeMe: { color: 'rgba(255,255,255,0.5)' },
+  bubbleTimeMe: { color: 'rgba(255,255,255,0.55)' },
   tick: {
     fontSize: 11,
-    color: 'rgba(255,255,255,0.5)',
+    color: 'rgba(255,255,255,0.55)',
     letterSpacing: -1,
   },
   tickRead: { color: Colors.teal },
+  tickFailed: { color: Colors.orange, fontFamily: Fonts.bold },
   inputBar: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -417,10 +516,12 @@ const styles = StyleSheet.create({
   },
   input: {
     flex: 1,
-    height: 44,
+    minHeight: 44,
+    maxHeight: 110,
     borderRadius: Radius.full,
     backgroundColor: Colors.background,
     paddingHorizontal: 16,
+    paddingVertical: 10,
     fontSize: 15,
     fontFamily: Fonts.regular,
     color: Colors.ink,
